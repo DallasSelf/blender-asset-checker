@@ -27,7 +27,8 @@ IMPORTERS = {
 def _settings(context):
     s = context.scene
     return dict(stretch_limit=s.asset_check_stretch, overlap_res=s.asset_check_uv_res,
-                max_influences=s.asset_check_max_influences)
+                max_influences=s.asset_check_max_influences, max_tris=s.asset_check_max_tris,
+                expected_size=s.asset_check_expected_size)
 
 
 class ASSETCHECK_OT_check_selected(bpy.types.Operator):
@@ -106,10 +107,13 @@ def _remove_new_ids(before):
     bpy.data.batch_remove([id_ for id_ in bpy.data.user_map() if id_.session_uid not in before])
 
 
-def check_folder(directory, stretch_limit=2.0, overlap_res=512, max_influences=4):
+def check_folder(directory, stretch_limit=2.0, overlap_res=512, max_influences=4,
+                 max_tris=100_000, expected_size=0.0):
     """Check every supported file in a folder. Usable from the command line,
     with the extension installed and enabled:
     blender -b --python-expr "import bl_ext.user_default.asset_checker as a; a.check_folder('C:/models')"
+    The settings are the same as check_object's (expected_size=0.14 for a
+    14 cm prop, for example).
     """
     files = sorted(f for f in os.listdir(directory)
                    if os.path.splitext(f)[1].lower() in IMPORTERS)
@@ -125,7 +129,8 @@ def check_folder(directory, stretch_limit=2.0, overlap_res=512, max_influences=4
         try:
             IMPORTERS[os.path.splitext(name)[1].lower()](os.path.join(directory, name))
             for obj in [o for o in temp.objects if o.type == "MESH"]:
-                rep = checks.check_object(obj, stretch_limit, overlap_res, max_influences)
+                rep = checks.check_object(obj, stretch_limit, overlap_res, max_influences,
+                                          max_tris, expected_size)
                 rep["file"] = name
                 rep["object"] = f"{name} / {obj.name}"
                 reports.append(rep)
@@ -186,6 +191,8 @@ class ASSETCHECK_PT_panel(bpy.types.Panel):
         box.prop(scene, "asset_check_stretch")
         box.prop(scene, "asset_check_uv_res")
         box.prop(scene, "asset_check_max_influences")
+        box.prop(scene, "asset_check_max_tris")
+        box.prop(scene, "asset_check_expected_size")
 
         if not scene.asset_check_report:
             return
@@ -221,6 +228,13 @@ def register():
     bpy.types.Scene.asset_check_max_influences = IntProperty(
         name="Max bones per vertex", default=4, min=1, max=16,
         description="Flag vertices moved by more bones than this (many game engines use 4)")
+    bpy.types.Scene.asset_check_max_tris = IntProperty(
+        name="Triangle budget", default=100_000, min=0,
+        description="Flag meshes with more triangles than this (0 = no budget)")
+    bpy.types.Scene.asset_check_expected_size = FloatProperty(
+        name="Expected size (m)", default=0.0, min=0.0, precision=3,
+        description=("Longest side the asset should have, in meters. Many generators scale every "
+                     "model to 1 m. 0 = only flag sizes below 1 cm or above 500 m"))
 
 
 def unregister():
@@ -230,3 +244,5 @@ def unregister():
     del bpy.types.Scene.asset_check_stretch
     del bpy.types.Scene.asset_check_uv_res
     del bpy.types.Scene.asset_check_max_influences
+    del bpy.types.Scene.asset_check_max_tris
+    del bpy.types.Scene.asset_check_expected_size

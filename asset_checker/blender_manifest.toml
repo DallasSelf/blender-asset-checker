@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "asset_checker"
-version = "0.2.0"
+version = "0.3.0"
 name = "Asset Checker"
 # Blender allows at most 64 characters here, with no punctuation at the end.
 tagline = "Find mesh, UV, rig and scale problems in AI-generated 3D models"

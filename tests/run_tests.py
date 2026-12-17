@@ -82,7 +82,7 @@ o = cube()
 o.data.materials.append(bpy.data.materials.new("M"))
 r = checks.check_object(o)
 for c in ["Open edges (holes)", "Non-manifold edges", "Loose geometry", "Inconsistent normals",
-          "UV overlap", "UV stretch", "Unapplied scale", "Materials"]:
+          "UV overlap", "UV stretch", "Unapplied scale", "Materials", "Triangle count"]:
     expect("clean cube", r, c, "PASS")
 expect("clean cube", r, "Split vertices", None)      # nothing to weld in a Blender mesh
 expect("clean cube", r, "Unapplied rotation", None)
@@ -177,6 +177,41 @@ def squash(bm):
 edit_bm(o, squash)
 expect("stretch", checks.check_object(o), "UV stretch", "FAIL")
 
+# 7b collapsed UVs on a big face: a sixth of the surface gets one texel's color
+fresh()
+o = cube()
+
+
+def collapse(faces, uvl):
+    for f in faces:
+        point = f.loops[0][uvl].uv.copy()
+        for loop in f.loops:
+            loop[uvl].uv = point
+
+
+edit_bm(o, lambda bm: collapse([bm.faces[0]], bm.loops.layers.uv.active))
+expect("collapsed face", checks.check_object(o), "Collapsed UVs", "WARN")
+
+# 7c collapsed slivers on a dense mesh (as in AI output): every 20th face of a
+# 200 x 200 grid, 5% of the surface. With a 64 px texture each one is far
+# smaller than a texel, so nothing shows. With no texture the checker assumes
+# 1024 px, where the same faces are bigger than a texel.
+fresh()
+bpy.ops.mesh.primitive_grid_add(x_subdivisions=200, y_subdivisions=200, size=1)
+o = bpy.context.active_object
+edit_bm(o, lambda bm: collapse(list(bm.faces)[::20], bm.loops.layers.uv.active))
+expect("collapsed slivers, no texture", checks.check_object(o), "Collapsed UVs", "WARN")
+mat = bpy.data.materials.new("Textured")
+if mat.node_tree is None:       # Blender versions before 5.0 create materials without nodes
+    mat.use_nodes = True
+mat.node_tree.nodes.new("ShaderNodeTexImage").image = bpy.data.images.new("Tex", 64, 64)
+o.data.materials.append(mat)
+expect("collapsed slivers, 64 px texture", checks.check_object(o), "Collapsed UVs", "PASS")
+
+# 7d triangle budget: the cube's 12 triangles against a budget of 10
+fresh()
+expect("triangle budget", checks.check_object(cube(), max_tris=10), "Triangle count", "WARN")
+
 # 8 no UVs, removed from Python with no mesh.update() (bug b: stale evaluated mesh)
 fresh()
 o = cube()
@@ -212,6 +247,13 @@ parent.scale = (1000, 1000, 1000)
 o.parent = parent
 bpy.context.view_layer.update()
 expect("parent scale", checks.check_object(o), "Real-world size", "WARN")
+
+# 9d expected size: a 1 m cube passes as a 1.2 m object, but not as a 14 cm
+# one (generators often scale every model to 1 m)
+fresh()
+o = cube()
+expect("expected 1.2 m", checks.check_object(o, expected_size=1.2), "Real-world size", "PASS")
+expect("expected 0.14 m", checks.check_object(o, expected_size=0.14), "Real-world size", "WARN")
 
 # --------------------------------------------------------------------- rig
 
@@ -291,6 +333,7 @@ r = checks.check_object(o)
 dt = time.time() - t
 print(f"perf: {len(o.data.polygons):,} faces in {dt:.2f}s ->", statuses(r))
 expect_true("perf under 10 s", dt < 10, f"{dt:.2f} s")
+expect("perf sphere", r, "Triangle count", "WARN")       # about 261,000 triangles
 
 # ------------------------------------------------------------ batch folder
 

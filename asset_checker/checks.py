@@ -100,11 +100,15 @@ def check_geometry(bm, area_bm=None):
     return out
 
 
-def check_topology(bm):
-    """Tri / quad / n-gon mix. Informational, with a warning for n-gons."""
+def check_topology(bm, max_tris=100_000):
+    """Tri / quad / n-gon mix (a warning for n-gons), and the triangle count
+    against a budget. Generators often deliver millions of triangles for a
+    small prop. max_tris=0 turns the budget off."""
     tris = quads = ngons = 0
+    n_tris = 0   # after triangulation: a face with n corners makes n - 2 triangles
     for f in bm.faces:
         n = len(f.verts)
+        n_tris += n - 2
         if n == 3:
             tris += 1
         elif n == 4:
@@ -117,7 +121,17 @@ def check_topology(bm):
     status = WARN if ngons else PASS
     res = _result("Face types", status, detail, ngons)
     res["stats"] = {"faces": len(bm.faces), "tris": tris, "quads": quads, "ngons": ngons}
-    return [res]
+    out = [res]
+
+    if max_tris and n_tris > max_tris:
+        out.append(_result("Triangle count", WARN,
+                           f"{n_tris:,} triangles: {n_tris / max_tris:.3g}x the budget of {max_tris:,}",
+                           n_tris))
+    else:
+        out.append(_result("Triangle count", PASS,
+                           f"{n_tris:,} triangles" + (f" (budget {max_tris:,})" if max_tris else ""),
+                           n_tris))
+    return out
 
 
 # ---------------------------------------------------------------------- UVs
@@ -198,8 +212,47 @@ def _rasterize(uv, lo, w, n_cells, grid, res):
     np.add.at(grid, cy[inside] * res + cx[inside], 1)
 
 
-def check_uvs(bm, mesh, stretch_limit=2.0, overlap_res=512):
-    """Missing UVs, overlaps, stretching, and UVs outside 0-1."""
+def _texture_res(obj, default=1024):
+    """(Largest image texture side in obj's materials, True), or (default,
+    False) when the materials use no image."""
+    best = 0
+    for slot in obj.material_slots:
+        tree = slot.material.node_tree if slot.material else None
+        for node in (tree.nodes if tree else []):
+            if node.type == "TEX_IMAGE" and node.image:
+                best = max(best, *node.image.size)
+    return (best, True) if best else (default, False)
+
+
+def _collapsed_uvs(collapsed, valid, uv_area, xyz_area, texture_res):
+    """Triangles with no UV area get a single texel's color. That only shows
+    when the triangle is bigger than one texel at the mesh's usual texel
+    density, so the warning counts those. Dense AI meshes have many tiny
+    slivers that collapse without any visible effect."""
+    res, found = texture_res
+    where = f"{res} px map" if found else f"no image texture, {res} px assumed"
+    total = xyz_area.sum()
+    n = int(collapsed.sum())
+    share_all = float(xyz_area[collapsed].sum() / total)
+    if valid.any():
+        density = uv_area[valid].sum() / xyz_area[valid].sum()   # UV area per unit of surface
+        texel = 1.0 / (density * res * res)                        # surface one texel covers
+        visible = collapsed & (xyz_area > texel)
+    else:
+        visible = collapsed
+    share_vis = float(xyz_area[visible].sum() / total)
+    if share_vis > 0.01:
+        return _result("Collapsed UVs", WARN,
+                       f"{int(visible.sum()):,} triangles bigger than one texel have no UV area: "
+                       f"{share_vis:.1%} of the surface ({where})", n)
+    return _result("Collapsed UVs", PASS,
+                   f"{n:,} triangles have no UV area ({share_all:.1%} of the surface); the ones bigger "
+                   f"than one texel cover {share_vis:.2%} ({where})", n)
+
+
+def check_uvs(bm, mesh, stretch_limit=2.0, overlap_res=512, texture_res=(1024, False)):
+    """Missing UVs, collapsed UVs, overlaps, stretching, and UVs outside 0-1.
+    texture_res is (pixels, found) from _texture_res()."""
     if not mesh.uv_layers:
         return [_result("UV map", FAIL, "No UV map", 1)]
     uv_layer = bm.loops.layers.uv.active or bm.loops.layers.uv[0]
@@ -213,10 +266,10 @@ def check_uvs(bm, mesh, stretch_limit=2.0, overlap_res=512):
     xyz_area = _tri_area_3d(xyz)
 
     # Zero-size UV faces: geometry that got no texture space at all.
-    collapsed = int(np.count_nonzero((uv_area < 1e-12) & (xyz_area > 1e-10)))
-    if collapsed:
-        out.append(_result("Collapsed UVs", WARN,
-                           f"{collapsed} triangles have no UV area", collapsed))
+    valid = (xyz_area > 1e-10) & (uv_area > 1e-12)
+    collapsed = (uv_area < 1e-12) & (xyz_area > 1e-10)
+    if collapsed.any():
+        out.append(_collapsed_uvs(collapsed, valid, uv_area, xyz_area, texture_res))
 
     outside = int(np.count_nonzero((uv < -1e-4) | (uv > 1 + 1e-4)))
 
@@ -231,7 +284,6 @@ def check_uvs(bm, mesh, stretch_limit=2.0, overlap_res=512):
     # Stretch: compare each triangle's texture density (UV area / 3D area)
     # with the mesh's overall density. Far off in either direction = stretched
     # or squashed texture.
-    valid = (xyz_area > 1e-10) & (uv_area > 1e-12)
     if valid.any():
         density = uv_area[valid] / xyz_area[valid]
         overall = uv_area[valid].sum() / xyz_area[valid].sum()
@@ -253,7 +305,16 @@ def check_uvs(bm, mesh, stretch_limit=2.0, overlap_res=512):
 
 # ------------------------------------------------------- transform & scale
 
-def check_transform(obj, size_min=0.01, size_max=500.0):
+# How far the longest side may be from the expected size, as a factor either
+# way. A first guess: it catches the 1 m that many generators scale every
+# model to, for anything much smaller or bigger than that.
+SIZE_TOLERANCE = 1.5
+
+
+def check_transform(obj, size_min=0.01, size_max=500.0, expected_size=0.0):
+    """Unapplied scale/rotation, negative scale, and real-world size. With an
+    expected_size (longest side in m), the size is compared with it; without
+    one, only sizes outside size_min..size_max are flagged."""
     out = []
     s = obj.scale
     if any(abs(v - 1.0) > 1e-4 for v in s):
@@ -277,13 +338,18 @@ def check_transform(obj, size_min=0.01, size_max=500.0):
     world_scale = obj.matrix_world.to_scale()
     d = [abs((max(c[i] for c in bb) - min(c[i] for c in bb)) * world_scale[i]) for i in range(3)]
     biggest = max(d)
-    status = WARN if (biggest < size_min or biggest > size_max) else PASS
-    out.append(_result(
-        "Real-world size", status,
-        f"{d[0]:.3g} x {d[1]:.3g} x {d[2]:.3g} m"
-        + (" (with the parent's scale)" if obj.parent else "")
-        + ("  (check units: this is unusually small or large)" if status == WARN else ""),
-        round(biggest, 4)))
+    dims = (f"{d[0]:.3g} x {d[1]:.3g} x {d[2]:.3g} m"
+            + (" (with the parent's scale)" if obj.parent else ""))
+    if expected_size > 0:
+        ratio = biggest / expected_size
+        off = ratio > SIZE_TOLERANCE or ratio < 1 / SIZE_TOLERANCE
+        status = WARN if off else PASS
+        detail = dims + (f": longest side is {ratio:.3g}x the expected {expected_size:g} m" if off
+                         else f", close to the expected {expected_size:g} m")
+    else:
+        status = WARN if (biggest < size_min or biggest > size_max) else PASS
+        detail = dims + ("  (check units: this is unusually small or large)" if status == WARN else "")
+    out.append(_result("Real-world size", status, detail, round(biggest, 4)))
     return out
 
 
@@ -437,9 +503,12 @@ def check_rig(obj, max_influences=4):
 
 # ------------------------------------------------------------- run it all
 
-def check_object(obj, stretch_limit=2.0, overlap_res=512, max_influences=4):
+def check_object(obj, stretch_limit=2.0, overlap_res=512, max_influences=4,
+                 max_tris=100_000, expected_size=0.0):
     """Run every check on one mesh object. Uses the evaluated mesh, so
-    modifiers are included, and leaves the original untouched."""
+    modifiers are included, and leaves the original untouched.
+    max_tris=0 turns the triangle budget off; expected_size=0 means no
+    expected size (only absurd sizes are flagged)."""
     import bpy
     # Some edits made from Python (uv_layers.remove(), for one) don't tell
     # Blender to re-evaluate the mesh, so the evaluated copy below would be
@@ -460,14 +529,14 @@ def check_object(obj, stretch_limit=2.0, overlap_res=512, max_influences=4):
                 "Split vertices", PASS,
                 f"{n_split} split vertices welded for the mesh checks (normal in glTF/FBX files)",
                 n_split))
-        results += check_topology(bm)
-        results += check_uvs(bm, mesh, stretch_limit, overlap_res)
+        results += check_topology(bm, max_tris)
+        results += check_uvs(bm, mesh, stretch_limit, overlap_res, _texture_res(obj))
     finally:
         bm.free()
         if welded is not None:
             welded.free()
         eval_obj.to_mesh_clear()
-    results += check_transform(obj)
+    results += check_transform(obj, expected_size=expected_size)
     results += check_materials(obj)
     results += check_rig(obj, max_influences)
     return {
