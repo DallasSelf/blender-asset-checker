@@ -6,6 +6,11 @@ can also go through a whole folder of exports and write the results to Markdown 
 
 It's aimed at AI output, but nothing in it is specific to AI, so it works on any mesh.
 
+<img src="docs/images/asset_check_panel.png" width="640" alt="The Asset Check sidebar panel in Blender showing PASS, WARN and FAIL rows for the Tripo character">
+
+*Check Selected on the Tripo character, with Expected size set to 1.75 m. The panel cuts long details short; Save
+Report and Check Folder write them out in full.*
+
 A generator can give you a model in a couple of minutes. That doesn't make it ready to use. The two Tripo models I
 tested both came in scaled to exactly 1 m, and the camera, a prop you'd hold in one hand, had almost 5 million
 triangles. This finds that kind of problem for me, so I can spend the time fixing it.
