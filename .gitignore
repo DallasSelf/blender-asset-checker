@@ -1,0 +1,45 @@
+# ---------------------------------------------------------------- Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+
+# --------------------------------------------------------------- Blender
+# Numbered backups (.blend1, .blend2 ...) and the temp file Blender writes while saving
+*.blend[0-9]
+*.blend[0-9][0-9]
+*.blend@
+quit.blend
+# Extension zips from "blender --command extension build": attach them to a GitHub release instead
+*.zip
+
+# ------------------------------------- reports the checker writes next to models
+asset_check_report.md
+asset_check_report.json
+
+# ------------------------------------ large binaries that never belong in this repo
+# Model weights
+*.pth
+*.pt
+*.ckpt
+*.safetensors
+*.onnx
+checkpoints/
+# Plates, depth passes and renders (screenshots for the README are .png/.jpg, which stay allowed)
+*.exr
+*.dpx
+*.mp4
+*.mov
+
+# ------------------------------------------------------------ OS / editors
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
