@@ -1,7 +1,7 @@
 """Asset Checker: catch the problems AI-generated 3D models usually have.
 
 Adds an "Asset Check" tab to the 3D View sidebar (press N):
-  - Check Selected: runs mesh, UV, transform and material checks
+  - Check Selected: runs mesh, UV, transform, material and rig checks
   - Select Problems: selects the bad geometry in Edit Mode so you can see it
   - Check Folder: imports every .glb/.gltf/.fbx/.obj in a folder, checks each
     one and writes a Markdown + JSON report next to the files
@@ -26,7 +26,8 @@ IMPORTERS = {
 
 def _settings(context):
     s = context.scene
-    return dict(stretch_limit=s.asset_check_stretch, overlap_res=s.asset_check_uv_res)
+    return dict(stretch_limit=s.asset_check_stretch, overlap_res=s.asset_check_uv_res,
+                max_influences=s.asset_check_max_influences)
 
 
 class ASSETCHECK_OT_check_selected(bpy.types.Operator):
@@ -92,9 +93,23 @@ class ASSETCHECK_OT_check_folder(bpy.types.Operator):
         return {"FINISHED"}
 
 
-def check_folder(directory, stretch_limit=2.0, overlap_res=512):
-    """Check every supported file in a folder. Usable from the command line:
-    blender -b --python-expr "import asset_checker as a; a.check_folder('C:/models')"
+def _id_uids():
+    """The session_uid of every data-block in the file right now."""
+    return {id_.session_uid for id_ in bpy.data.user_map()}
+
+
+def _remove_new_ids(before):
+    """Delete every data-block created since `before` was taken: the temporary
+    scene and everything the importer made (objects, meshes, materials,
+    images, node groups ...). Data that was already in the file is left alone,
+    even if it is unused (a file-wide orphan purge would delete that too)."""
+    bpy.data.batch_remove([id_ for id_ in bpy.data.user_map() if id_.session_uid not in before])
+
+
+def check_folder(directory, stretch_limit=2.0, overlap_res=512, max_influences=4):
+    """Check every supported file in a folder. Usable from the command line,
+    with the extension installed and enabled:
+    blender -b --python-expr "import bl_ext.user_default.asset_checker as a; a.check_folder('C:/models')"
     """
     files = sorted(f for f in os.listdir(directory)
                    if os.path.splitext(f)[1].lower() in IMPORTERS)
@@ -104,12 +119,13 @@ def check_folder(directory, stretch_limit=2.0, overlap_res=512):
     original = window.scene
     reports = []
     for name in files:
+        before = _id_uids()
         temp = bpy.data.scenes.new("_asset_check_temp")
         window.scene = temp
         try:
             IMPORTERS[os.path.splitext(name)[1].lower()](os.path.join(directory, name))
             for obj in [o for o in temp.objects if o.type == "MESH"]:
-                rep = checks.check_object(obj, stretch_limit, overlap_res)
+                rep = checks.check_object(obj, stretch_limit, overlap_res, max_influences)
                 rep["file"] = name
                 rep["object"] = f"{name} / {obj.name}"
                 reports.append(rep)
@@ -119,10 +135,7 @@ def check_folder(directory, stretch_limit=2.0, overlap_res=512):
                                          "detail": str(err), "count": 1}]})
         finally:
             window.scene = original
-            for obj in list(temp.objects):
-                bpy.data.objects.remove(obj, do_unlink=True)
-            bpy.data.scenes.remove(temp)
-    bpy.data.orphans_purge(do_recursive=True)
+            _remove_new_ids(before)
     with open(os.path.join(directory, "asset_check_report.md"), "w", encoding="utf-8") as f:
         f.write(checks.report_to_markdown(reports, f"Asset check: {os.path.basename(os.path.normpath(directory))}"))
     with open(os.path.join(directory, "asset_check_report.json"), "w", encoding="utf-8") as f:
@@ -172,6 +185,7 @@ class ASSETCHECK_PT_panel(bpy.types.Panel):
         box.label(text="Settings")
         box.prop(scene, "asset_check_stretch")
         box.prop(scene, "asset_check_uv_res")
+        box.prop(scene, "asset_check_max_influences")
 
         if not scene.asset_check_report:
             return
@@ -204,6 +218,9 @@ def register():
     bpy.types.Scene.asset_check_uv_res = IntProperty(
         name="Overlap grid", default=512, min=64, max=4096,
         description="Resolution used to detect overlapping UVs (higher is finer but slower)")
+    bpy.types.Scene.asset_check_max_influences = IntProperty(
+        name="Max bones per vertex", default=4, min=1, max=16,
+        description="Flag vertices moved by more bones than this (many game engines use 4)")
 
 
 def unregister():
@@ -212,3 +229,4 @@ def unregister():
     del bpy.types.Scene.asset_check_report
     del bpy.types.Scene.asset_check_stretch
     del bpy.types.Scene.asset_check_uv_res
+    del bpy.types.Scene.asset_check_max_influences

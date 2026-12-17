@@ -1,9 +1,10 @@
 schema_version = "1.0.0"
 
 id = "asset_checker"
-version = "0.1.0"
+version = "0.2.0"
 name = "Asset Checker"
-tagline = "Check AI-generated models for mesh, UV, scale and material problems"
+# Blender allows at most 64 characters here, with no punctuation at the end.
+tagline = "Find mesh, UV, rig and scale problems in AI-generated 3D models"
 maintainer = "Dallas Self"
 type = "add-on"
 
@@ -11,7 +12,7 @@ blender_version_min = "4.2.0"
 
 license = ["SPDX:GPL-3.0-or-later"]
 
-tags = ["Mesh", "UV", "Import-Export"]
+tags = ["Mesh", "UV", "Rigging", "Import-Export"]
 
 [permissions]
 files = "Import models from a folder and write check reports to disk"

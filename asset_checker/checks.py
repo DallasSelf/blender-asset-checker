@@ -24,8 +24,31 @@ def _result(name, status, detail, count=0):
 
 # ---------------------------------------------------------------- geometry
 
-def check_geometry(bm):
-    """Holes, non-manifold edges, loose parts, degenerate faces, winding."""
+def weld_copy(bm, rel_dist=1e-5):
+    """Return (copy of bm with coincident vertices merged, number merged).
+
+    glTF files (and often FBX/OBJ) split vertices along UV seams and hard
+    edges, so one closed surface arrives as separate patches. The edge and
+    normal checks need those patches joined again, so they run on a welded
+    copy. The merge distance scales with the mesh: rel_dist times the
+    bounding-box diagonal (0.01 mm on a 1 m model). UVs live on face
+    corners, so welding keeps them."""
+    welded = bm.copy()
+    if not welded.verts:
+        return welded, 0
+    co = np.array([v.co[:] for v in welded.verts])
+    dist = rel_dist * float(np.linalg.norm(co.max(axis=0) - co.min(axis=0)))
+    before = len(welded.verts)
+    bmesh.ops.remove_doubles(welded, verts=list(welded.verts), dist=dist)
+    return welded, before - len(welded.verts)
+
+
+def check_geometry(bm, area_bm=None):
+    """Holes, non-manifold edges, loose verts/edges, zero-area faces, winding.
+
+    Pass the welded mesh as bm. Zero-area faces are counted on area_bm (the
+    unwelded mesh) when given, because welding deletes faces whose corners
+    sit on the same spot, which are exactly the zero-area ones."""
     out = []
 
     boundary = [e for e in bm.edges if e.is_boundary]
@@ -52,7 +75,7 @@ def check_geometry(bm):
         f"{len(loose_v)} loose verts, {len(loose_e)} loose edges" if n_loose else "None",
         n_loose))
 
-    tiny = [f for f in bm.faces if f.calc_area() < 1e-10]
+    tiny = [f for f in (area_bm or bm).faces if f.calc_area() < 1e-10]
     out.append(_result(
         "Zero-area faces",
         WARN if tiny else PASS,
@@ -116,21 +139,48 @@ def _tri_area_3d(t):
     return 0.5 * np.linalg.norm(np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1)
 
 
-def _uv_overlap_fraction(uv, res):
-    """Rasterize UV triangles onto a res x res grid (sampling cell centers)
-    and return the share of covered cells hit by more than one triangle.
-    In a clean layout every cell center lies in at most one triangle."""
-    uv = np.clip(uv, 0.0, 1.0) * res
+def _uv_overlap_fraction(uv, res, max_cells=2_000_000):
+    """Rasterize UV triangles onto a res x res grid over the 0-1 tile and
+    return the share of covered cells hit by more than one triangle.
+    In a clean layout every cell lies in at most one triangle.
+
+    Only the 0-1 tile is checked: the parts of triangles outside it are left
+    out (clamping them onto the border counted as false overlap). Triangles
+    of every size are checked; they are processed in chunks of about
+    `max_cells` grid cells (one big triangle in bands of rows), so memory
+    stays bounded at any grid size."""
+    uv = uv * res
     lo = np.floor(uv.min(axis=1) - 0.5).astype(int).clip(0, res - 1)
     hi = np.ceil(uv.max(axis=1) - 0.5).astype(int).clip(0, res - 1)
     w = hi[:, 0] - lo[:, 0] + 1
-    h = hi[:, 1] - lo[:, 1] + 1
-    n_cells = w * h
-    keep = n_cells < res * res // 4          # skip absurdly large tris
-    tri_idx = np.repeat(np.nonzero(keep)[0], n_cells[keep])
-    if tri_idx.size == 0:
-        return 0.0
-    start = np.repeat(np.cumsum(n_cells[keep]) - n_cells[keep], n_cells[keep])
+    n_cells = w * (hi[:, 1] - lo[:, 1] + 1)
+
+    grid = np.zeros(res * res, dtype=np.int32)
+    ends = np.cumsum(n_cells)
+    first = 0
+    while first < len(uv):
+        done = ends[first - 1] if first else 0
+        # Take triangles until the chunk reaches max_cells (always at least one).
+        last = max(int(np.searchsorted(ends, done + max_cells, side="right")), first + 1)
+        if n_cells[first] > max_cells:
+            # One triangle bigger than the whole budget: do its box in bands of rows.
+            rows = max(1, max_cells // int(w[first]))
+            for y in range(lo[first, 1], hi[first, 1] + 1, rows):
+                band = min(rows, hi[first, 1] - y + 1)
+                _rasterize(uv[first:first + 1], np.array([[lo[first, 0], y]]), w[first:first + 1],
+                           w[first:first + 1] * band, grid, res)
+            last = first + 1
+        else:
+            _rasterize(uv[first:last], lo[first:last], w[first:last], n_cells[first:last], grid, res)
+        first = last
+    covered = np.count_nonzero(grid)
+    return float(np.count_nonzero(grid > 1)) / covered if covered else 0.0
+
+
+def _rasterize(uv, lo, w, n_cells, grid, res):
+    """Add 1 to every grid cell whose sample point lies inside a triangle."""
+    tri_idx = np.repeat(np.arange(len(uv)), n_cells)
+    start = np.repeat(np.cumsum(n_cells) - n_cells, n_cells)
     local = np.arange(tri_idx.size) - start
     cx = lo[tri_idx, 0] + local % w[tri_idx]
     cy = lo[tri_idx, 1] + local // w[tri_idx]
@@ -145,11 +195,7 @@ def _uv_overlap_fraction(uv, res):
     neg = (d1 < 0) | (d2 < 0) | (d3 < 0)
     pos = (d1 > 0) | (d2 > 0) | (d3 > 0)
     inside = ~(neg & pos)
-
-    grid = np.zeros(res * res, dtype=np.int32)
-    np.add.at(grid, (cy[inside] * res + cx[inside]), 1)
-    covered = np.count_nonzero(grid)
-    return float(np.count_nonzero(grid > 1)) / covered if covered else 0.0
+    np.add.at(grid, cy[inside] * res + cx[inside], 1)
 
 
 def check_uvs(bm, mesh, stretch_limit=2.0, overlap_res=512):
@@ -172,11 +218,15 @@ def check_uvs(bm, mesh, stretch_limit=2.0, overlap_res=512):
         out.append(_result("Collapsed UVs", WARN,
                            f"{collapsed} triangles have no UV area", collapsed))
 
-    # Overlap
-    frac = _uv_overlap_fraction(uv, overlap_res)
+    outside = int(np.count_nonzero((uv < -1e-4) | (uv > 1 + 1e-4)))
+
+    # Overlap. Triangles with no UV area cover nothing, so they are left out
+    # (otherwise many collapsed triangles on one spot look like an overlap).
+    frac = _uv_overlap_fraction(uv[uv_area > 1e-12], overlap_res)
     status = FAIL if frac > 0.05 else WARN if frac > 0.005 else PASS
     out.append(_result("UV overlap", status,
-                       f"{frac:.1%} of used UV space is shared by more than one face", round(frac, 4)))
+                       f"{frac:.1%} of used UV space is shared by more than one face"
+                       + (" (0-1 tile only)" if outside else ""), round(frac, 4)))
 
     # Stretch: compare each triangle's texture density (UV area / 3D area)
     # with the mesh's overall density. Far off in either direction = stretched
@@ -194,7 +244,6 @@ def check_uvs(bm, mesh, stretch_limit=2.0, overlap_res=512):
             f"{bad_share:.1%} of the surface has texel density off by more than {stretch_limit:g}x",
             round(bad_share, 4)))
 
-    outside = int(np.count_nonzero((uv < -1e-4) | (uv > 1 + 1e-4)))
     if outside:
         out.append(_result("UVs outside 0-1", WARN,
                            "Some UVs fall outside 0-1 (fine for tiling or UDIMs, a problem otherwise)",
@@ -213,24 +262,43 @@ def check_transform(obj, size_min=0.01, size_max=500.0):
     else:
         out.append(_result("Unapplied scale", PASS, "Scale is 1"))
 
-    r = obj.rotation_euler
-    if any(abs(v) > 1e-4 for v in r):
+    angle = _rotation_angle(obj)
+    if angle > 1e-4:
         out.append(_result("Unapplied rotation", WARN,
-                           "Object has rotation that isn't applied", 1))
+                           f"Object is rotated {math.degrees(angle):.3g} degrees and it isn't applied", 1))
 
     if any(v < 0 for v in s):
         out.append(_result("Negative scale", FAIL,
                            "Negative scale flips normals on export", 1))
 
-    d = obj.dimensions
+    # Size in world space, so a scaled parent (common in imported hierarchies)
+    # counts too. bound_box is in the object's own space, before any scale.
+    bb = obj.bound_box
+    world_scale = obj.matrix_world.to_scale()
+    d = [abs((max(c[i] for c in bb) - min(c[i] for c in bb)) * world_scale[i]) for i in range(3)]
     biggest = max(d)
     status = WARN if (biggest < size_min or biggest > size_max) else PASS
     out.append(_result(
         "Real-world size", status,
-        f"{d.x:.3g} x {d.y:.3g} x {d.z:.3g} m"
+        f"{d[0]:.3g} x {d[1]:.3g} x {d[2]:.3g} m"
+        + (" (with the parent's scale)" if obj.parent else "")
         + ("  (check units: this is unusually small or large)" if status == WARN else ""),
         round(biggest, 4)))
     return out
+
+
+def _rotation_angle(obj):
+    """The object's own rotation as one angle in radians, in any rotation
+    mode. The glTF importer stores rotation as a quaternion, so reading
+    rotation_euler alone misses it."""
+    mode = obj.rotation_mode
+    if mode == "QUATERNION":
+        angle = obj.rotation_quaternion.angle
+    elif mode == "AXIS_ANGLE":
+        angle = abs(obj.rotation_axis_angle[0]) % (2 * math.pi)
+    else:
+        angle = obj.rotation_euler.to_quaternion().angle
+    return min(angle, 2 * math.pi - angle)  # 350 degrees is a 10 degree turn
 
 
 def check_materials(obj):
@@ -258,27 +326,150 @@ def check_materials(obj):
     return [_result("Materials", PASS, f"{len(mats)} material(s)")]
 
 
+# --------------------------------------------------------------------- rig
+
+def _flip_side(name):
+    """The matching bone name on the other side, or `name` if it has no side.
+    Blender's flip_name handles 'arm.L', 'Arm_L' and 'LeftHand'. This also
+    handles a namespace prefix ('mixamorig:LeftArm', common on auto-rigs)
+    and a side as its own word ('Bip01 L Thigh')."""
+    import bpy
+    flipped = bpy.utils.flip_name(name)
+    if flipped != name:
+        return flipped
+    prefix, colon, base = name.rpartition(":")
+    if colon and bpy.utils.flip_name(base) != base:
+        return prefix + colon + bpy.utils.flip_name(base)
+    words = name.split(" ")
+    swap = {"L": "R", "R": "L", "l": "r", "r": "l"}
+    for i, word in enumerate(words):
+        if word in swap:
+            words[i] = swap[word]
+            return " ".join(words)
+    return name
+
+
+def _find_armature(obj):
+    """(Armature modifier or None, armature object or None) for a mesh.
+    A mesh can also be deformed by an armature parent with no modifier."""
+    for mod in obj.modifiers:
+        if mod.type == "ARMATURE":
+            return mod, mod.object
+    if obj.parent and obj.parent.type == "ARMATURE" and obj.parent_type == "ARMATURE":
+        return None, obj.parent
+    return None, None
+
+
+def check_rig(obj, max_influences=4):
+    """Skinning checks for a mesh deformed by an armature: the armature
+    itself, vertices no bone moves, weights that don't add up to 1, too many
+    bones per vertex, and left/right bones without a partner.
+    Returns nothing for meshes without a rig."""
+    mod, arm = _find_armature(obj)
+    if mod is None and arm is None:
+        return []
+    if arm is None:
+        return [_result("Armature", FAIL, "Armature modifier has no armature object set", 1)]
+
+    deform = {b.name for b in arm.data.bones if b.use_deform}
+    s = arm.scale
+    scaled = any(abs(v - 1.0) > 1e-4 for v in s)
+    out = []
+
+    if mod is not None and not mod.use_vertex_groups:
+        out.append(_result("Armature", WARN if scaled else PASS,
+                           f"'{arm.name}' deforms by bone envelopes, not weights; weight checks skipped", 0))
+        return out
+
+    # Vertex group index -> bone name, for groups that drive a deform bone.
+    # Other groups (masks, hair density ...) don't move the mesh.
+    bone_of_group = {vg.index: vg.name for vg in obj.vertex_groups if vg.name in deform}
+    unweighted = bad_sum = too_many = 0
+    weighted_bones = set()
+    for v in obj.data.vertices:
+        weights = [(bone_of_group[g.group], g.weight) for g in v.groups
+                   if g.group in bone_of_group and g.weight > 1e-6]
+        if not weights:
+            unweighted += 1
+            continue
+        weighted_bones.update(name for name, _ in weights)
+        if abs(sum(w for _, w in weights) - 1.0) > 0.01:
+            bad_sum += 1
+        if len(weights) > max_influences:
+            too_many += 1
+    n_verts = max(len(obj.data.vertices), 1)
+
+    unused = len(deform - weighted_bones)
+    detail = (f"'{arm.name}': {len(deform)} deform bones"
+              + (f", {unused} move no vertices" if unused else ""))
+    if scaled:
+        out.append(_result("Armature", WARN, detail + f". Armature scale is ({s.x:.3g}, {s.y:.3g}, "
+                                                      f"{s.z:.3g}). Apply it before export", 1))
+    else:
+        out.append(_result("Armature", PASS, detail))
+
+    out.append(_result(
+        "Unweighted vertices", WARN if unweighted else PASS,
+        f"{unweighted} vertices ({unweighted / n_verts:.1%}) follow no bone and will stay behind"
+        if unweighted else "Every vertex follows a bone", unweighted))
+    out.append(_result(
+        "Weight sums", WARN if bad_sum else PASS,
+        f"{bad_sum} vertices have weights that don't add up to 1 (most pipelines expect normalized weights)"
+        if bad_sum else "Weights add up to 1", bad_sum))
+    out.append(_result(
+        "Bone influences", WARN if too_many else PASS,
+        f"{too_many} vertices are moved by more than {max_influences} bones"
+        if too_many else f"No vertex has more than {max_influences} bones", too_many))
+
+    bones = {b.name for b in arm.data.bones}
+    sided = [n for n in bones if _flip_side(n) != n]
+    unpaired = sorted(n for n in sided if _flip_side(n) not in bones)
+    if unpaired:
+        out.append(_result("Left/right bones", WARN,
+                           f"{len(unpaired)} bones have no partner on the other side: "
+                           + ", ".join(unpaired[:3]) + (" ..." if len(unpaired) > 3 else ""),
+                           len(unpaired)))
+    else:
+        out.append(_result("Left/right bones", PASS,
+                           f"{len(sided) // 2} left/right pairs" if sided else "No left/right bone names"))
+    return out
+
+
 # ------------------------------------------------------------- run it all
 
-def check_object(obj, stretch_limit=2.0, overlap_res=512):
+def check_object(obj, stretch_limit=2.0, overlap_res=512, max_influences=4):
     """Run every check on one mesh object. Uses the evaluated mesh, so
     modifiers are included, and leaves the original untouched."""
     import bpy
+    # Some edits made from Python (uv_layers.remove(), for one) don't tell
+    # Blender to re-evaluate the mesh, so the evaluated copy below would be
+    # stale. Tagging the mesh makes the depsgraph rebuild it.
+    obj.data.update_tag()
     depsgraph = bpy.context.evaluated_depsgraph_get()
     eval_obj = obj.evaluated_get(depsgraph)
     mesh = eval_obj.to_mesh()
     bm = bmesh.new()
+    welded = None
     try:
         bm.from_mesh(mesh)
+        welded, n_split = weld_copy(bm)
         results = []
-        results += check_geometry(bm)
+        results += check_geometry(welded, area_bm=bm)
+        if n_split:
+            results.append(_result(
+                "Split vertices", PASS,
+                f"{n_split} split vertices welded for the mesh checks (normal in glTF/FBX files)",
+                n_split))
         results += check_topology(bm)
         results += check_uvs(bm, mesh, stretch_limit, overlap_res)
     finally:
         bm.free()
+        if welded is not None:
+            welded.free()
         eval_obj.to_mesh_clear()
     results += check_transform(obj)
     results += check_materials(obj)
+    results += check_rig(obj, max_influences)
     return {
         "object": obj.name,
         "status": worst([r["status"] for r in results]),
@@ -286,14 +477,20 @@ def check_object(obj, stretch_limit=2.0, overlap_res=512):
     }
 
 
+def _md_cell(text):
+    """Make text safe for one Markdown table cell: line breaks become spaces
+    (an import error message can span several lines) and pipes are escaped."""
+    return " ".join(str(text).split()).replace("|", "\\|")
+
+
 def report_to_markdown(reports, title="Asset check"):
     lines = [f"# {title}", ""]
     for rep in reports:
-        lines.append(f"## {rep['object']}: {rep['status']}")
+        lines.append(f"## {' '.join(str(rep['object']).split())}: {rep['status']}")
         lines.append("")
         lines.append("| Check | Result | Detail |")
         lines.append("|---|---|---|")
         for r in rep["results"]:
-            lines.append(f"| {r['check']} | {r['status']} | {r['detail']} |")
+            lines.append(f"| {_md_cell(r['check'])} | {r['status']} | {_md_cell(r['detail'])} |")
         lines.append("")
     return "\n".join(lines)
