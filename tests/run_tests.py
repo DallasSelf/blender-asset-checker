@@ -43,6 +43,11 @@ def statuses(rep):
     return {r["check"]: r["status"] for r in rep["results"]}
 
 
+def row(rep, check):
+    """One result row by check name ({} if missing)."""
+    return next((r for r in rep["results"] if r["check"] == check), {})
+
+
 def edit_bm(o, fn):
     """Run fn on a bmesh of o's mesh, then write it back."""
     me = o.data
@@ -81,9 +86,11 @@ fresh()
 o = cube()
 o.data.materials.append(bpy.data.materials.new("M"))
 r = checks.check_object(o)
-for c in ["Open edges (holes)", "Non-manifold edges", "Loose geometry", "Inconsistent normals",
-          "UV overlap", "UV stretch", "Unapplied scale", "Materials", "Triangle count"]:
+for c in ["Open edges (holes)", "Separate pieces", "Non-manifold edges", "Loose geometry",
+          "Inconsistent normals", "UV overlap", "UV stretch", "Unapplied scale", "Materials",
+          "Texture maps", "Triangle count"]:
     expect("clean cube", r, c, "PASS")
+expect_true("clean cube is one piece", row(r, "Separate pieces").get("count") == 1)
 expect("clean cube", r, "Split vertices", None)      # nothing to weld in a Blender mesh
 expect("clean cube", r, "Unapplied rotation", None)
 expect("clean cube", r, "Armature", None)            # no rig, no rig rows
@@ -93,6 +100,48 @@ fresh()
 o = cube()
 edit_bm(o, lambda bm: bmesh.ops.delete(bm, geom=[bm.faces[0]], context="FACES_ONLY"))
 expect("hole", checks.check_object(o), "Open edges (holes)", "WARN")
+
+
+# 2b a closed body plus a separate open accessory (a loose quad, like the
+# open shells of an AI character's pouches): the open edges are reported as
+# the accessory's, not as a hole in the body
+def add_quad(bm, x):
+    vs = [bm.verts.new((x, y, z)) for y, z in ((0, 0), (0.1, 0), (0.1, 0.1), (0, 0.1))]
+    bm.faces.new(vs)
+
+
+fresh()
+o = cube()
+edit_bm(o, lambda bm: add_quad(bm, 2))
+r = checks.check_object(o)
+expect("accessory", r, "Open edges (holes)", "WARN")
+expect_true("accessory: 2 pieces", row(r, "Separate pieces").get("count") == 2)
+expect_true("accessory: body reported closed",
+            "the largest piece is closed" in row(r, "Open edges (holes)").get("detail", ""),
+            row(r, "Open edges (holes)").get("detail"))
+
+# 2c the same with a hole in the body too: the open edges are split by piece
+edit_bm(o, lambda bm: bmesh.ops.delete(bm, geom=[bm.faces[0]], context="FACES_ONLY"))
+detail = row(checks.check_object(o), "Open edges (holes)").get("detail", "")
+expect_true("hole + accessory: split count",
+            "4 on the largest piece, 4 on 1 of the 1 other pieces" in detail, detail)
+
+
+# 2d a triangle that touches the cube at one corner only is not a separate
+# piece (Blender's Separate > By Loose Parts keeps them together too). Its
+# other corners point away from the cube, so welding can't join them to it.
+def corner_fin(bm):
+    bm.verts.ensure_lookup_table()
+    v = bm.verts[0]
+    a = bm.verts.new(v.co + v.co.normalized())
+    b = bm.verts.new(v.co + v.co.normalized() + Vector((0, 0, 1)))
+    bm.faces.new((v, a, b))
+
+
+fresh()
+o = cube()
+edit_bm(o, corner_fin)
+expect_true("corner contact: one piece", row(checks.check_object(o), "Separate pieces").get("count") == 1)
 
 # 3 loose vert
 fresh()
@@ -255,6 +304,62 @@ o = cube()
 expect("expected 1.2 m", checks.check_object(o, expected_size=1.2), "Real-world size", "PASS")
 expect("expected 0.14 m", checks.check_object(o, expected_size=0.14), "Real-world size", "WARN")
 
+# --------------------------------------------------------------- texture maps
+
+
+def material_with_maps(name, maps, empty_normal=False):
+    """A material whose Principled BSDF gets a small image on each input in
+    `maps` (the normal through a Normal Map node, as importers wire it).
+    empty_normal adds a Normal Map node with no image, as the FBX importer
+    leaves when a model comes with only a color map."""
+    mat = bpy.data.materials.new(name)
+    if mat.node_tree is None:       # Blender versions before 5.0 create materials without nodes
+        mat.use_nodes = True
+    nt = mat.node_tree
+    bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+    for inp in maps:
+        tex = nt.nodes.new("ShaderNodeTexImage")
+        tex.image = bpy.data.images.new(f"{name} {inp}", 16, 16)
+        if inp == "Normal":
+            nm = nt.nodes.new("ShaderNodeNormalMap")
+            nt.links.new(tex.outputs["Color"], nm.inputs["Color"])
+            nt.links.new(nm.outputs["Normal"], bsdf.inputs["Normal"])
+        else:
+            nt.links.new(tex.outputs["Color"], bsdf.inputs[inp])
+    if empty_normal:
+        nt.links.new(nt.nodes.new("ShaderNodeNormalMap").outputs["Normal"], bsdf.inputs["Normal"])
+    return mat
+
+
+def check_with(maps, empty_normal=False):
+    """Check a cube with a material_with_maps() material."""
+    fresh()
+    o = cube()
+    o.data.materials.append(material_with_maps("M", maps, empty_normal))
+    return checks.check_object(o)
+
+
+# 9e full PBR set (like the Tripo camera), base color + normal, and a plain
+# material with no images all pass
+for label, maps in (("full PBR", ["Base Color", "Normal", "Roughness", "Metallic"]),
+                    ("color + normal", ["Base Color", "Normal"]), ("plain", [])):
+    expect(label, check_with(maps), "Texture maps", "PASS")
+
+# 9f only a color map, and the empty Normal Map node (the Tripo character)
+r = check_with(["Base Color"], empty_normal=True)
+expect("color only, empty normal", r, "Texture maps", "WARN")
+detail = row(r, "Texture maps").get("detail", "")
+expect_true("color only, empty normal: both named",
+            "only a base color map" in detail and "Normal input" in detail, detail)
+expect("color only", check_with(["Base Color"]), "Texture maps", "WARN")
+
+# 9g an empty Normal Map node is flagged even when the other maps are there
+expect("empty normal", check_with(["Base Color", "Roughness"], empty_normal=True), "Texture maps", "WARN")
+
+# 9h no material: the Materials row warns, and there is no Texture maps row
+fresh()
+expect("no material", checks.check_object(cube()), "Texture maps", None)
+
 # --------------------------------------------------------------------- rig
 
 
@@ -321,6 +426,18 @@ expect("unpaired mixamo", checks.check_object(rigged_cube(["mixamorig:LeftArm"])
 # 10f armature modifier with no armature object
 fresh()
 expect("no armature", checks.check_object(rigged_cube(["spine"], with_armature=False)), "Armature", "FAIL")
+
+# 10g a posed skinned mesh is checked in its rest pose: the bone scales the
+# 1 m cube to 3 m, but the size is still 1 m, and the pose comes back after
+fresh()
+o = rigged_cube(["spine"])
+arm = o.modifiers["Armature"].object
+arm.pose.bones["spine"].scale = (3, 3, 3)
+r = checks.check_object(o, expected_size=1.0)
+expect("posed rig", r, "Real-world size", "PASS")
+expect_true("posed rig: pose restored", arm.data.pose_position == "POSE")
+expect_true("posed rig: rest pose noted", "rest pose" in row(r, "Armature").get("detail", ""),
+            row(r, "Armature").get("detail"))
 
 # ------------------------------------------------------------- performance
 

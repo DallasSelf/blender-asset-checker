@@ -43,20 +43,78 @@ def weld_copy(bm, rel_dist=1e-5):
     return welded, before - len(welded.verts)
 
 
+def _piece_labels(bm):
+    """Split a mesh into its separate pieces: the parts Blender's Separate >
+    By Loose Parts makes (parts touching at a single vertex count as one).
+    Returns (label per vertex index, mask of vertices that belong to a face).
+    Vertices in the same piece share a label.
+
+    Works on all edges at once in numpy: each pass hooks every piece onto the
+    lowest-numbered piece it touches, then follows the hooks to the end. A
+    few passes are enough even for millions of vertices, where a walk from
+    face to face in Python would take far longer."""
+    bm.verts.index_update()
+    n = len(bm.verts)
+    ev = np.array([(e.verts[0].index, e.verts[1].index) for e in bm.edges if e.link_faces],
+                  dtype=np.int64).reshape(-1, 2)
+    label = np.arange(n)
+    a, b = ev[:, 0], ev[:, 1]
+    while True:
+        la, lb = label[a], label[b]
+        apart = la != lb
+        if not apart.any():
+            break
+        np.minimum.at(label, np.maximum(la, lb)[apart], np.minimum(la, lb)[apart])
+        while True:                          # follow the hooks until each points at its piece's root
+            nxt = label[label]
+            if np.array_equal(nxt, label):
+                break
+            label = nxt
+    in_face = np.zeros(n, dtype=bool)
+    in_face[ev.ravel()] = True
+    return label, in_face
+
+
 def check_geometry(bm, area_bm=None):
-    """Holes, non-manifold edges, loose verts/edges, zero-area faces, winding.
+    """Holes, separate pieces, non-manifold edges, loose verts/edges,
+    zero-area faces, winding.
 
     Pass the welded mesh as bm. Zero-area faces are counted on area_bm (the
     unwelded mesh) when given, because welding deletes faces whose corners
     sit on the same spot, which are exactly the zero-area ones."""
     out = []
 
+    # Separate pieces: AI characters often come as a body plus many loose
+    # accessories (pouches, headset parts ...), each an open shell. Telling
+    # which open edges are on the main piece separates holes in the body from
+    # the normal borders of those accessories.
+    label, in_face = _piece_labels(bm)
+    sizes = np.bincount(label[in_face], minlength=len(label))
+    n_pieces = int(np.count_nonzero(sizes))
+    main = int(sizes.argmax()) if n_pieces else -1
+
     boundary = [e for e in bm.edges if e.is_boundary]
-    out.append(_result(
-        "Open edges (holes)",
-        WARN if boundary else PASS,
-        f"{len(boundary)} edges on an open border" if boundary else "Mesh is closed",
-        len(boundary)))
+    detail = f"{len(boundary)} edges on an open border" if boundary else "Mesh is closed"
+    if boundary and n_pieces > 1:
+        on_main = sum(1 for e in boundary if label[e.verts[0].index] == main)
+        open_others = len({int(label[e.verts[0].index]) for e in boundary} - {main})
+        others = f"{open_others} of the {n_pieces - 1} other pieces"
+        if on_main == len(boundary):
+            detail += ", all on the largest piece"
+        elif on_main == 0:
+            detail += f", all on {others} (the largest piece is closed)"
+        else:
+            detail += f": {on_main} on the largest piece, {len(boundary) - on_main} on {others}"
+    out.append(_result("Open edges (holes)", WARN if boundary else PASS, detail, len(boundary)))
+
+    if n_pieces > 1:
+        rest = int(in_face.sum()) - int(sizes[main])
+        who = "the other has" if n_pieces == 2 else f"the {n_pieces - 1:,} others have"
+        detail = (f"{n_pieces:,} separate pieces: the largest has {int(sizes[main]):,} vertices, "
+                  f"{who} {rest:,}")
+    else:
+        detail = "One connected piece"
+    out.append(_result("Separate pieces", PASS, detail, n_pieces))
 
     # Edges shared by 3+ faces: the classic "this can't exist in real life" case.
     nonmanifold = [e for e in bm.edges if len(e.link_faces) > 2]
@@ -392,6 +450,73 @@ def check_materials(obj):
     return [_result("Materials", PASS, f"{len(mats)} material(s)")]
 
 
+# The Principled BSDF inputs a PBR texture set feeds (input name, label).
+_PBR_MAPS = (("Base Color", "base color"), ("Normal", "normal"),
+             ("Roughness", "roughness"), ("Metallic", "metallic"))
+
+
+def _images_feeding(socket):
+    """Image textures that feed a shader input, following the links back
+    through any nodes in between (Normal Map, Separate Color, Mix ...).
+    Images inside node groups are not followed."""
+    images, seen = [], set()
+    stack = [link.from_node for link in socket.links]
+    while stack:
+        node = stack.pop()
+        if node.as_pointer() in seen:
+            continue
+        seen.add(node.as_pointer())
+        if node.type == "TEX_IMAGE":
+            if node.image:
+                images.append(node.image)
+        else:
+            stack += [link.from_node for inp in node.inputs for link in inp.links]
+    return images
+
+
+def check_texture_maps(obj):
+    """Which texture maps feed each material's Principled BSDF: base color,
+    normal, roughness, metallic. Generators sometimes deliver only the color,
+    so every part (skin, cloth, metal) gets the same flat roughness and no
+    surface detail. Warns when a material has a base color texture but
+    neither a roughness nor a normal map, and when the Normal input is wired
+    to a node (an empty Normal Map, say) that no texture feeds.
+    No row for meshes whose materials have no Principled BSDF."""
+    notes, warn = [], False
+    for mat in dict.fromkeys(s.material for s in obj.material_slots if s.material):
+        bsdfs = [n for n in mat.node_tree.nodes if n.type == "BSDF_PRINCIPLED"] if mat.node_tree else []
+        if not bsdfs:
+            continue
+        imgs = {name: [im for b in bsdfs if b.inputs.get(name) for im in _images_feeding(b.inputs[name])]
+                for name, _ in _PBR_MAPS}
+        have = [label for name, label in _PBR_MAPS if imgs[name]]
+        px = max((max(im.size) for ims in imgs.values() for im in ims), default=0)
+        parts = [", ".join(have) + (f" ({px} px)" if px else "") if have else "no image textures"]
+        fixed = [f"{label} {bsdfs[0].inputs[name].default_value:.3g}" for name, label in _PBR_MAPS[2:]
+                 if bsdfs[0].inputs.get(name) and not bsdfs[0].inputs[name].is_linked]
+        if fixed:
+            verb = " are fixed values" if len(fixed) > 1 else " is a fixed value"
+            parts.append(" and ".join(fixed) + verb)
+        color_only = bool(imgs["Base Color"]) and not imgs["Roughness"] and not imgs["Normal"]
+        empty_normal = any(b.inputs["Normal"].is_linked for b in bsdfs if b.inputs.get("Normal")) \
+            and not imgs["Normal"]
+        if color_only and have == ["base color"]:
+            parts[0] = f"only a base color map ({px} px)"
+        elif color_only:
+            parts.append("no roughness or normal map")
+        if empty_normal:
+            parts.append("the Normal input is wired to a node with no texture")
+        bad = color_only or empty_normal
+        warn |= bad
+        notes.append((not bad, f"{mat.name}: " + "; ".join(parts)))
+    if not notes:
+        return []
+    notes.sort(key=lambda n: n[0])          # materials with problems first
+    detail = ". ".join(text for _, text in notes[:3]) + (" ..." if len(notes) > 3 else "")
+    return [_result("Texture maps", WARN if warn else PASS, detail,
+                    sum(1 for ok, _ in notes if not ok))]
+
+
 # --------------------------------------------------------------------- rig
 
 def _flip_side(name):
@@ -510,35 +635,51 @@ def check_object(obj, stretch_limit=2.0, overlap_res=512, max_influences=4,
     max_tris=0 turns the triangle budget off; expected_size=0 means no
     expected size (only absurd sizes are flagged)."""
     import bpy
-    # Some edits made from Python (uv_layers.remove(), for one) don't tell
-    # Blender to re-evaluate the mesh, so the evaluated copy below would be
-    # stale. Tagging the mesh makes the depsgraph rebuild it.
-    obj.data.update_tag()
-    depsgraph = bpy.context.evaluated_depsgraph_get()
-    eval_obj = obj.evaluated_get(depsgraph)
-    mesh = eval_obj.to_mesh()
-    bm = bmesh.new()
-    welded = None
+    # A skinned mesh is checked in its rest pose: the evaluated mesh follows
+    # the armature, so otherwise the size and UV stretch would depend on the
+    # animation frame that happens to be showing (a walk pose is a third as
+    # wide as the T-pose). The armature goes back to its pose afterwards.
+    _, arm = _find_armature(obj)
+    posed = arm is not None and arm.data.pose_position == "POSE"
+    if posed:
+        arm.data.pose_position = "REST"
+    results = []
     try:
-        bm.from_mesh(mesh)
-        welded, n_split = weld_copy(bm)
-        results = []
-        results += check_geometry(welded, area_bm=bm)
-        if n_split:
-            results.append(_result(
-                "Split vertices", PASS,
-                f"{n_split} split vertices welded for the mesh checks (normal in glTF/FBX files)",
-                n_split))
-        results += check_topology(bm, max_tris)
-        results += check_uvs(bm, mesh, stretch_limit, overlap_res, _texture_res(obj))
+        # Some edits made from Python (uv_layers.remove(), for one) don't tell
+        # Blender to re-evaluate the mesh, so the evaluated copy below would be
+        # stale. Tagging the mesh makes the depsgraph rebuild it.
+        obj.data.update_tag()
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        eval_obj = obj.evaluated_get(depsgraph)
+        mesh = eval_obj.to_mesh()
+        bm = bmesh.new()
+        welded = None
+        try:
+            bm.from_mesh(mesh)
+            welded, n_split = weld_copy(bm)
+            results += check_geometry(welded, area_bm=bm)
+            if n_split:
+                results.append(_result(
+                    "Split vertices", PASS,
+                    f"{n_split} split vertices welded for the mesh checks (normal in glTF/FBX files)",
+                    n_split))
+            results += check_topology(bm, max_tris)
+            results += check_uvs(bm, mesh, stretch_limit, overlap_res, _texture_res(obj))
+        finally:
+            bm.free()
+            if welded is not None:
+                welded.free()
+            eval_obj.to_mesh_clear()
+        results += check_transform(obj, expected_size=expected_size)   # bound_box is posed too
     finally:
-        bm.free()
-        if welded is not None:
-            welded.free()
-        eval_obj.to_mesh_clear()
-    results += check_transform(obj, expected_size=expected_size)
+        if posed:
+            arm.data.pose_position = "POSE"
     results += check_materials(obj)
-    results += check_rig(obj, max_influences)
+    results += check_texture_maps(obj)
+    rig = check_rig(obj, max_influences)
+    if rig and arm is not None:
+        rig[0]["detail"] += " (mesh checked in its rest pose)"
+    results += rig
     return {
         "object": obj.name,
         "status": worst([r["status"] for r in results]),
